@@ -63,7 +63,7 @@
 <body>
 <main>
   <h1>Walking Pad</h1>
-  <div class="sub">Steuerung per Bluetooth – ohne PitPat-App, ohne Konto, ohne Cloud.</div>
+  <div class="sub">Steuerung per Bluetooth – ohne PitPat-App, ohne Konto, ohne Cloud. · Version 4</div>
 
   <div id="unsupported" class="warnbox">
     Dieser Browser kann kein Web-Bluetooth. Bitte <b>Chrome</b> oder <b>Edge</b> (Android, Windows, Mac, ChromeOS) verwenden.
@@ -192,7 +192,7 @@ const PKT = {
   heartbeat: () => new Uint8Array([0x6A,0x05,0xFD,0xF8,0x43]),
   info:      () => new Uint8Array([0x6A,0x05,0xD7,0xD2,0x43]),
   start:  k => inner23(kmhRaw(k), 1, 4),
-  speed:  k => inner23(kmhRaw(k), 5, 4),
+  speed:  k => SPEED_FMTS[speedFmt].make(k),
   pause:  k => inner23(kmhRaw(k), 1, 2),
   stop:   () => inner23(0, 1, 0),
   buzzer(on){                         // controlBuzzerSwitch: Byte12 0x00 = an, 0x10 = aus
@@ -206,6 +206,16 @@ const PKT = {
   },
   unlock: () => new Uint8Array([0x6B,0x05,0x9D,0x98,0x43]),
 };
+
+/* Mehrere bekannte Tempo-Formate; das erste, das das Pad annimmt, wird gemerkt */
+const SPEED_FMTS = [
+  { name:"A (Rampe 5)", make: k => inner23(kmhRaw(k), 5, 4) },
+  { name:"B (qdomyos)", make: k => { const r=kmhRaw(k);
+      const p=new Uint8Array([0x6a,0x17,0,0,0,0,(r>>8)&255,r&255,0x01,0x00,0x64,0x00,0x0c,0,0,0,0,0,0x16,0x7a,0x67,0,0x43]);
+      p[21]=xor(p,1,20); return p; } },
+  { name:"C (Rampe 1)", make: k => inner23(kmhRaw(k), 1, 4) },
+];
+let speedFmt = 0, speedCheck = null;
 
 /* ---------- Senden: Kommandos werden als Antwort auf Status-Pakete geschickt ---------- */
 async function rawWrite(ch, data, label){
@@ -243,7 +253,7 @@ function onNotify(ev){
   rxCount++; lastRx = Date.now();
   if (rxCount <= 5) log("← roh "+chunk.length+" Byte: "+hex(chunk));
   $("rxInfo").textContent = rxCount;
-  const startsNew = (chunk[0]===0x6A || chunk[0]===0x4D);
+  const startsNew = (chunk[0]===0x68 || chunk[0]===0x6A || chunk[0]===0x4D);
   if (startsNew || !rxBuf || (Date.now()-rxBufT) > 400) rxBuf = chunk;
   else { const n=new Uint8Array(rxBuf.length+chunk.length); n.set(rxBuf); n.set(chunk,rxBuf.length); rxBuf=n; }
   rxBufT = Date.now();
@@ -253,11 +263,11 @@ function onNotify(ev){
     if (L >= 5 && L <= 120 && p.length < L+4) return;        // wartet auf Rest
     p = p.slice(4, L >= 5 && L <= 120 ? 4+L : p.length);
   }
-  if (p[0]===0x6A && p.length>=2 && p[1]>=31 && p[1]<=120 && p[1]>p.length) return; // wartet auf Rest
+  if ((p[0]===0x68 || p[0]===0x6A) && p.length>=2 && p[1]>=31 && p[1]<=120 && p[1]>p.length) return; // wartet auf Rest
   rxBuf = null;
   // Status-Paket ggf. auch mit Versatz suchen
   let off = 0;
-  if (p[0]!==0x6A){ const i = p.indexOf(0x6A); if (i>0 && p.length-i >= 31) off = i; }
+  if (p[0]!==0x68 && p[0]!==0x6A){ const i = p.findIndex((b,j)=> (b===0x68||b===0x6A) && p[j+1]>=31 && p[j+1]<=120); if (i>0 && p.length-i >= 31) off = i; }
   if (off) p = p.slice(off);
   if (p.length >= 31) parseStatus(p);
   else if (p.length && p.length !== 5) log("← "+hex(p));
@@ -286,6 +296,7 @@ function parseStatus(p){
   $("vKcal").textContent = kcal;
   const s = Math.floor(dur); $("vTime").textContent = Math.floor(s/60)+":"+String(s%60).padStart(2,"0");
   if (running===1 && tgt>0 && !gotStatus){ targetKmh = tgt; showTarget(); }
+  checkSpeedAccepted(tgt);
   $("fw").textContent = fwVer; $("maxSp").textContent = fmt(maxKmh)+" km/h";
 
   // Piepser-Status (nur bei neueren Firmwares im Paket enthalten)
@@ -387,7 +398,26 @@ function setState(){
 function setSpeed(k){
   targetKmh = Math.round(Math.min(maxKmh, Math.max(1, k))*10)/10;
   showTarget(); store.set("speed", targetKmh);
-  if (wrChar) enqueue(PKT.speed(targetKmh), "Tempo "+fmt(targetKmh)+" km/h");
+  sendSpeed();
+}
+function sendSpeed(){
+  if (!wrChar) return;
+  enqueue(PKT.speed(targetKmh), "Tempo "+fmt(targetKmh)+" km/h [Format "+SPEED_FMTS[speedFmt].name+"]");
+  speedCheck = { kmh: targetKmh, t: Date.now(), tries: speedCheck && speedCheck.kmh===targetKmh ? speedCheck.tries : 0 };
+}
+function checkSpeedAccepted(tgt){
+  if (!speedCheck || running !== 1) return;
+  if (Math.abs(tgt - speedCheck.kmh) < 0.06){
+    if (speedCheck.tries) log("✓ Tempo-Format "+SPEED_FMTS[speedFmt].name+" funktioniert");
+    store.set("speedFmt", speedFmt); speedCheck = null; return;
+  }
+  if (Date.now() - speedCheck.t > 2500){
+    if (speedCheck.tries >= SPEED_FMTS.length-1){ log("✗ Pad nimmt keines der Tempo-Formate an"); speedCheck=null; return; }
+    speedFmt = (speedFmt+1) % SPEED_FMTS.length; speedCheck.tries++;
+    log("Tempo nicht übernommen – versuche Format "+SPEED_FMTS[speedFmt].name);
+    enqueue(PKT.speed(speedCheck.kmh), "Tempo "+fmt(speedCheck.kmh)+" km/h [Format "+SPEED_FMTS[speedFmt].name+"]");
+    speedCheck.t = Date.now();
+  }
 }
 function buildPresets(){
   const el = $("presets"); el.innerHTML = "";
@@ -404,7 +434,7 @@ $("startBtn").onclick = () => {
   enqueue(PKT.start(targetKmh), "Start "+fmt(targetKmh)+" km/h", true);
   // Das Pad läuft immer mit 1 km/h an – Zieltempo nach dem Anlaufen nachschicken
   clearTimeout(startTimer);
-  startTimer = setTimeout(() => { if (wrChar) enqueue(PKT.speed(targetKmh), "Tempo "+fmt(targetKmh)+" km/h"); }, 3500);
+  startTimer = setTimeout(() => { if (wrChar && Math.abs(targetKmh-1) > 0.05) sendSpeed(); }, 3500);
 };
 $("pauseBtn").onclick = () => enqueue(PKT.pause(targetKmh), "Pause", true);
 $("stopBtn").onclick  = () => { clearTimeout(startTimer); queue = []; enqueue(PKT.stop(), "STOPP", true); };
@@ -421,6 +451,7 @@ $("copyLogBtn").onclick = () => { try { navigator.clipboard.writeText($("log").t
 $("buzzOff").checked = store.get("buzzOff", true);
 $("spkOff").checked  = store.get("spkOff", false);
 targetKmh = store.get("speed", 2.0);
+speedFmt = Math.min(store.get("speedFmt", 0), SPEED_FMTS.length-1);
 showTarget(); buildPresets(); setState();
 if (!navigator.bluetooth) $("unsupported").style.display = "block";
 </script>
