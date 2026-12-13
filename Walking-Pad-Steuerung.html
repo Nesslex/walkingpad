@@ -125,7 +125,7 @@
   <div class="card">
     <details>
       <summary>Technik-Protokoll (für Fehlersuche)</summary>
-      <p class="note">Variante: <span id="variant">–</span> · Firmware: <span id="fw">–</span> · Max: <span id="maxSp">–</span></p>
+      <p class="note">Variante: <span id="variant">–</span> · Pakete empfangen: <span id="rxInfo">0</span> · Firmware: <span id="fw">–</span> · Max: <span id="maxSp">–</span></p>
       <div class="row" style="margin-bottom:6px">
         <button id="scanAllBtn" class="small">Alle Geräte zeigen</button>
         <button id="copyLogBtn" class="small">Protokoll kopieren</button>
@@ -156,7 +156,7 @@ const fmt = (n, d=1) => n.toFixed(d).replace(".", ",");
 const xor = (a, from, to) => { let x = 0; for (let i = from; i <= to; i++) x ^= a[i]; return x; };
 
 let dev=null, wrChar=null, ntChar=null, unlockChar=null, V=null;
-let seq=0, queue=[], busy=false, lastRx=0, hbTimer=null, rxBuf=null;
+let seq=0, queue=[], busy=false, lastRx=0, hbTimer=null, rxBuf=null, rxBufT=0, rxCount=0, startTimer=null;
 let running=3, targetKmh=2.0, maxKmh=6.0, unitMph=false, fwVer=null, gotStatus=false;
 
 /* Settings (localStorage optional) */
@@ -240,14 +240,27 @@ async function pump(forceHeartbeat=false){
 function onNotify(ev){
   const chunk = new Uint8Array(ev.target.value.buffer.slice(ev.target.value.byteOffset, ev.target.value.byteOffset+ev.target.value.byteLength));
   // einfache Zusammensetzung, falls das Paket in mehreren Stücken kommt
-  if (chunk[0]===0x6A || chunk[0]===0x4D || !rxBuf) rxBuf = chunk;
+  rxCount++; lastRx = Date.now();
+  if (rxCount <= 5) log("← roh "+chunk.length+" Byte: "+hex(chunk));
+  $("rxInfo").textContent = rxCount;
+  const startsNew = (chunk[0]===0x6A || chunk[0]===0x4D);
+  if (startsNew || !rxBuf || (Date.now()-rxBufT) > 400) rxBuf = chunk;
   else { const n=new Uint8Array(rxBuf.length+chunk.length); n.set(rxBuf); n.set(chunk,rxBuf.length); rxBuf=n; }
+  rxBufT = Date.now();
   let p = rxBuf;
-  if (p[0]===0x4D && p.length>=4){ if (p.length < p[3]+4) return; p = p.slice(4, 4+p[3]); }
-  if (p[0]===0x6A && p.length>=2 && p[1]>p.length) return;   // wartet auf Rest
-  rxBuf = null; lastRx = Date.now();
-  if (p.length >= 31 && p[0]===0x6A) parseStatus(p);
-  else if (p.length) log("← "+hex(p));
+  if (p[0]===0x4D && p.length>=4){
+    const L = p[3];
+    if (L >= 5 && L <= 120 && p.length < L+4) return;        // wartet auf Rest
+    p = p.slice(4, L >= 5 && L <= 120 ? 4+L : p.length);
+  }
+  if (p[0]===0x6A && p.length>=2 && p[1]>=31 && p[1]<=120 && p[1]>p.length) return; // wartet auf Rest
+  rxBuf = null;
+  // Status-Paket ggf. auch mit Versatz suchen
+  let off = 0;
+  if (p[0]!==0x6A){ const i = p.indexOf(0x6A); if (i>0 && p.length-i >= 31) off = i; }
+  if (off) p = p.slice(off);
+  if (p.length >= 31) parseStatus(p);
+  else if (p.length && p.length !== 5) log("← "+hex(p));
   pump(true);   // Antwort: wartender Befehl oder Heartbeat
 }
 
@@ -325,7 +338,7 @@ async function connect(acceptAll=false){
 
     await ntChar.startNotifications();
     ntChar.addEventListener("characteristicvaluechanged", onNotify);
-    queue = []; seq = 0; gotStatus = false; running = 3;
+    queue = []; seq = 0; gotStatus = false; running = 3; rxCount = 0; rxBuf = null;
 
     // Initialisierung wie Original-App
     await rawWrite(wrChar, frame(PKT.heartbeat()), "Init");
@@ -374,7 +387,7 @@ function setState(){
 function setSpeed(k){
   targetKmh = Math.round(Math.min(maxKmh, Math.max(1, k))*10)/10;
   showTarget(); store.set("speed", targetKmh);
-  if (running===1 || running===0) enqueue(PKT.speed(targetKmh), "Tempo "+fmt(targetKmh)+" km/h");
+  if (wrChar) enqueue(PKT.speed(targetKmh), "Tempo "+fmt(targetKmh)+" km/h");
 }
 function buildPresets(){
   const el = $("presets"); el.innerHTML = "";
@@ -387,9 +400,14 @@ function buildPresets(){
 
 $("connectBtn").onclick = () => wrChar ? disconnect() : connect(false);
 $("scanAllBtn").onclick = () => { if (!wrChar) connect(true); };
-$("startBtn").onclick = () => { enqueue(PKT.start(targetKmh), "Start "+fmt(targetKmh)+" km/h", true); };
+$("startBtn").onclick = () => {
+  enqueue(PKT.start(targetKmh), "Start "+fmt(targetKmh)+" km/h", true);
+  // Das Pad läuft immer mit 1 km/h an – Zieltempo nach dem Anlaufen nachschicken
+  clearTimeout(startTimer);
+  startTimer = setTimeout(() => { if (wrChar) enqueue(PKT.speed(targetKmh), "Tempo "+fmt(targetKmh)+" km/h"); }, 3500);
+};
 $("pauseBtn").onclick = () => enqueue(PKT.pause(targetKmh), "Pause", true);
-$("stopBtn").onclick  = () => { queue = []; enqueue(PKT.stop(), "STOPP", true); };
+$("stopBtn").onclick  = () => { clearTimeout(startTimer); queue = []; enqueue(PKT.stop(), "STOPP", true); };
 $("minusBtn").onclick = () => setSpeed(targetKmh - 0.5);
 $("plusBtn").onclick  = () => setSpeed(targetKmh + 0.5);
 $("slider").oninput   = e => { $("tgtSpeed").textContent = fmt(+e.target.value); };
